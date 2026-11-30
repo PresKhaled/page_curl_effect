@@ -178,12 +178,18 @@ class _CurlDragGestureRecognizer extends OneSequenceGestureRecognizer {
       final Velocity velocity =
           _velocityTracker?.getVelocity() ?? Velocity.zero;
       final bool wasAccepted = _accepted;
+      if (!wasAccepted) {
+        resolve(GestureDisposition.rejected);
+      }
       _reset(event.pointer);
       if (wasAccepted) {
         controller.onDragEnd(velocity: velocity.pixelsPerSecond);
       }
     } else if (event is PointerCancelEvent) {
       final bool wasAccepted = _accepted;
+      if (!wasAccepted) {
+        resolve(GestureDisposition.rejected);
+      }
       _reset(event.pointer);
       if (wasAccepted) {
         controller.onDragCancel();
