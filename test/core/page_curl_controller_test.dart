@@ -158,5 +158,98 @@ void main() {
           reason: 'After jumping back to page 0, initialPage must reflect '
               'the new position.');
     });
+
+    // -----------------------------------------------------------------------
+    // Regression: RTL & LTR delta-driven curl direction + fling completion
+    // -----------------------------------------------------------------------
+
+    test('RTL mid-page swipe left-to-right flips forward and completes on fling', () {
+      final rtlCtrl = PageCurlController(
+        vsync: vsync,
+        itemCount: 10,
+        config: const PageCurlConfig(
+          hotspotRatio: 0.5,
+          dragCompletionThreshold: 0.22,
+          flingVelocityThreshold: 380.0,
+        ),
+        initialPage: 2,
+      );
+      rtlCtrl.setPageSize(const Size(400, 800));
+      rtlCtrl.setTextDirection(TextDirection.rtl);
+
+      // Start from center (x=220) and swipe right (+dx = +30) -> forward in RTL!
+      final started = rtlCtrl.onDragStartWithDelta(
+        const Offset(220, 400),
+        const Offset(250, 400),
+        const Offset(30, 0),
+      );
+      expect(started, isTrue);
+      expect(rtlCtrl.direction, CurlDirection.forward);
+      expect(rtlCtrl.cornerOrigin, const Offset(0, 800));
+      expect(rtlCtrl.state, CurlState.dragging);
+
+      // Forward fling in RTL has positive dx velocity -> must animateForward (complete)!
+      rtlCtrl.onDragEnd(velocity: const Offset(600, 0));
+      expect(rtlCtrl.state, CurlState.animatingForward);
+      rtlCtrl.dispose();
+    });
+
+    test('RTL swipe right-to-left flips backward and completes on negative dx fling', () {
+      final rtlCtrl = PageCurlController(
+        vsync: vsync,
+        itemCount: 10,
+        config: const PageCurlConfig(
+          hotspotRatio: 0.5,
+          dragCompletionThreshold: 0.22,
+          flingVelocityThreshold: 380.0,
+        ),
+        initialPage: 2,
+      );
+      rtlCtrl.setPageSize(const Size(400, 800));
+      rtlCtrl.setTextDirection(TextDirection.rtl);
+
+      // Swipe left (-dx = -30) -> backward in RTL!
+      final started = rtlCtrl.onDragStartWithDelta(
+        const Offset(180, 400),
+        const Offset(150, 400),
+        const Offset(-30, 0),
+      );
+      expect(started, isTrue);
+      expect(rtlCtrl.direction, CurlDirection.backward);
+      expect(rtlCtrl.cornerOrigin, const Offset(400, 800));
+
+      rtlCtrl.onDragEnd(velocity: const Offset(-600, 0));
+      expect(rtlCtrl.state, CurlState.animatingForward);
+      rtlCtrl.dispose();
+    });
+
+    test('LTR slow drag past 22% completes without fling', () {
+      final ltrCtrl = PageCurlController(
+        vsync: vsync,
+        itemCount: 10,
+        config: const PageCurlConfig(
+          hotspotRatio: 0.5,
+          dragCompletionThreshold: 0.22,
+          flingVelocityThreshold: 380.0,
+        ),
+        initialPage: 0,
+      );
+      ltrCtrl.setPageSize(const Size(400, 800));
+      ltrCtrl.setTextDirection(TextDirection.ltr);
+
+      final started = ltrCtrl.onDragStartWithDelta(
+        const Offset(380, 600),
+        const Offset(360, 600),
+        const Offset(-20, 0),
+      );
+      expect(started, isTrue);
+      expect(ltrCtrl.direction, CurlDirection.forward);
+
+      // Drag 100px left (25% of 400px width) and release slowly.
+      ltrCtrl.onDragUpdate(const Offset(280, 600));
+      ltrCtrl.onDragEnd(velocity: Offset.zero);
+      expect(ltrCtrl.state, CurlState.animatingForward);
+      ltrCtrl.dispose();
+    });
   });
 }

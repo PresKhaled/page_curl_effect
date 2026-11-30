@@ -200,27 +200,34 @@ void main() {
   // -------------------------------------------------------------------------
 
   group('computeFlipCompletionTarget', () {
-    test('bottom-right corner → target is bottom-left (horizontal axis)', () {
+    test('bottom-right corner → target sweeps fold line past left edge', () {
       final target = PageCurlPhysics.computeFlipCompletionTarget(
         bottomRight,
         pageSize,
         CurlAxis.horizontal,
       );
-      expect(target, equals(Offset(0, 600)));
+      expect(target.dx, closeTo(-pageSize.width * 1.05, 1e-6));
+      expect(target.dy, equals(600));
     });
 
-    test('bottom-left corner → target is bottom-right (horizontal axis)', () {
+    test('bottom-left corner → target sweeps fold line past right edge', () {
       final target = PageCurlPhysics.computeFlipCompletionTarget(
         bottomLeft,
         pageSize,
         CurlAxis.horizontal,
       );
-      expect(target, equals(Offset(400, 600)));
+      expect(target.dx, closeTo(pageSize.width * 2.05, 1e-6));
+      expect(target.dy, equals(600));
     });
 
-    test('bottom-right corner → target is top-right (vertical axis)', () {
-      final target = PageCurlPhysics.computeFlipCompletionTarget(bottomRight, pageSize, CurlAxis.vertical);
-      expect(target, equals(Offset(400, 0)));
+    test('bottom-right corner → target sweeps fold line past top edge', () {
+      final target = PageCurlPhysics.computeFlipCompletionTarget(
+        bottomRight,
+        pageSize,
+        CurlAxis.vertical,
+      );
+      expect(target.dx, equals(400));
+      expect(target.dy, closeTo(-pageSize.height * 1.05, 1e-6));
     });
   });
 
@@ -322,5 +329,30 @@ void main() {
       // The corner should be inside (or on the edge of) the curl clip.
       expect(curlPath.contains(Offset(399, 599)), isTrue);
     });
+
+    test(
+      'flat clip path is empty once fold line sweeps past the opposite edge',
+      () {
+        final target = PageCurlPhysics.computeFlipCompletionTarget(
+          bottomRight,
+          pageSize,
+          CurlAxis.horizontal,
+        );
+        final fold = PageCurlPhysics.computeFoldLine(bottomRight, target)!;
+        final flatPath = PageCurlPhysics.computeFlatClipPath(
+          pageSize,
+          fold,
+          bottomRight,
+        );
+        final curlPath = PageCurlPhysics.computeCurlClipPath(
+          pageSize,
+          fold,
+          bottomRight,
+        );
+
+        expect(flatPath.getBounds().isEmpty, isTrue);
+        expect(curlPath.getBounds().isEmpty, isFalse);
+      },
+    );
   });
 }

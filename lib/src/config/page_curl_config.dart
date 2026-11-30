@@ -49,8 +49,8 @@ class PageCurlConfig {
   /// The ratio of page width that defines the gesture hotspot zones at the
   /// left and right edges for initiating a curl drag.
   ///
-  /// Range: 0.0 – 0.5. A value of 0.25 means the outer 25% on each side
-  /// is a valid drag-start zone.
+  /// Range: `0.0 – 0.5`. A value of `0.25` means the outer 25% on each side
+  /// is a valid drag-start zone, while `0.5` allows drags anywhere on the page.
   final double hotspotRatio;
 
   /// Whether tapping on the left/right side of the page triggers a flip.

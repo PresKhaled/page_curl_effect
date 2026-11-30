@@ -106,15 +106,17 @@ class PageCurlPhysics {
     FoldLine foldLine,
     Offset cornerOrigin,
   ) {
-    // We clip by constructing a large polygon on the "flat" side of the fold.
-    // Strategy: Find the intersections of the fold line with the page rect
-    // edges, then construct the polygon from the page corners on the flat
-    // side plus the two intersection points.
-
     final intersections = _foldLinePageIntersections(foldLine, pageSize);
 
     if (intersections.length < 2) {
-      // Fold line doesn't cross the page — return full page path.
+      // If the fold line does not intersect the page bounds, either the curl
+      // has not entered the page yet (entire page is on the flat side) or the
+      // fold line has swept completely past the opposite edge (entire page is on
+      // the corner/lifted side, so nothing of the flat sheet remains).
+      final pageCenter = Offset(pageSize.width / 2.0, pageSize.height / 2.0);
+      if (_isOnSameSideAsCorner(pageCenter, foldLine, cornerOrigin)) {
+        return Path();
+      }
       return Path()
         ..addRect(Rect.fromLTWH(0, 0, pageSize.width, pageSize.height));
     }
@@ -141,7 +143,15 @@ class PageCurlPhysics {
     final intersections = _foldLinePageIntersections(foldLine, pageSize);
 
     if (intersections.length < 2) {
-      return Path(); // No curl visible.
+      // When the entire page lies on the corner side (after the fold line exits
+      // the opposite edge), keep the full page rect so any remaining tail of
+      // the reflected sheet renders smoothly until it clears the viewport.
+      final pageCenter = Offset(pageSize.width / 2.0, pageSize.height / 2.0);
+      if (_isOnSameSideAsCorner(pageCenter, foldLine, cornerOrigin)) {
+        return Path()
+          ..addRect(Rect.fromLTWH(0, 0, pageSize.width, pageSize.height));
+      }
+      return Path();
     }
 
     return _buildHalfPlanePath(
@@ -152,6 +162,22 @@ class PageCurlPhysics {
       cornerOrigin,
       keepCornerSide: true, // keep the side containing the corner
     );
+  }
+
+  static bool _isOnSameSideAsCorner(
+    Offset point,
+    FoldLine foldLine,
+    Offset cornerOrigin,
+  ) {
+    final normalX = foldLine.direction.dy;
+    final normalY = -foldLine.direction.dx;
+    final dPoint =
+        (point.dx - foldLine.midpoint.dx) * normalX +
+        (point.dy - foldLine.midpoint.dy) * normalY;
+    final dCorner =
+        (cornerOrigin.dx - foldLine.midpoint.dx) * normalX +
+        (cornerOrigin.dy - foldLine.midpoint.dy) * normalY;
+    return dPoint * dCorner >= 0;
   }
 
   // ---------------------------------------------------------------------------
@@ -238,23 +264,26 @@ class PageCurlPhysics {
     return Offset(cx, cy);
   }
 
-  /// Returns `true` if [touchPosition] falls within any of the corner
+  /// Returns `true` if [touchPosition] falls within any of the edge
   /// hotspot zones defined by [hotspotRatio].
   ///
-  /// Hotspots are rectangular zones at the page's left and right edges,
-  /// spanning the full height, each with width = `pageWidth * hotspotRatio`.
+  /// When [hotspotRatio] is `>= 0.5`, the two opposing zones span the full
+  /// page width/height so drags may originate anywhere on the page.
   static bool isInHotspot(
     Offset touchPosition,
     Size pageSize,
     double hotspotRatio,
     CurlAxis curlAxis,
   ) {
+    if (hotspotRatio >= 0.5) return true;
     if (curlAxis == CurlAxis.vertical) {
       final zoneHeight = pageSize.height * hotspotRatio;
-      return touchPosition.dy <= zoneHeight || touchPosition.dy >= pageSize.height - zoneHeight;
+      return touchPosition.dy <= zoneHeight ||
+          touchPosition.dy >= pageSize.height - zoneHeight;
     } else {
       final zoneWidth = pageSize.width * hotspotRatio;
-      return touchPosition.dx <= zoneWidth || touchPosition.dx >= pageSize.width - zoneWidth;
+      return touchPosition.dx <= zoneWidth ||
+          touchPosition.dx >= pageSize.width - zoneWidth;
     }
   }
 
@@ -276,20 +305,24 @@ class PageCurlPhysics {
 
   /// Computes the target touch point for a **completed forward flip**.
   ///
-  /// This is the point diagonally opposite the [cornerOrigin] on the page,
-  /// representing the page being fully flipped over.
+  /// The fold line is the perpendicular bisector of [cornerOrigin] and the
+  /// touch point, so the touch point must travel past `2×` the page extent
+  /// (i.e. `-1.05 * width` from the right edge or `2.05 * width` from the left
+  /// edge) for the fold line to sweep completely off the opposite edge.
   static Offset computeFlipCompletionTarget(
     Offset cornerOrigin,
     Size pageSize,
     CurlAxis curlAxis,
   ) {
     if (curlAxis == CurlAxis.vertical) {
-      // Mirror only the Y coordinate to simulate a vertical page flip.
-      final targetY = cornerOrigin.dy < pageSize.height / 2 ? pageSize.height : 0.0;
+      final targetY = cornerOrigin.dy < pageSize.height / 2
+          ? pageSize.height * 2.05
+          : -pageSize.height * 1.05;
       return Offset(cornerOrigin.dx, targetY);
     } else {
-      // Mirror only the X coordinate to simulate a horizontal page flip.
-      final targetX = cornerOrigin.dx < pageSize.width / 2 ? pageSize.width : 0.0;
+      final targetX = cornerOrigin.dx < pageSize.width / 2
+          ? pageSize.width * 2.05
+          : -pageSize.width * 1.05;
       return Offset(targetX, cornerOrigin.dy);
     }
   }
@@ -325,10 +358,10 @@ class PageCurlPhysics {
       // For vertical curling, the "spine" is horizontal (top/bottom edge).
       if (cornerOrigin.dy >= pageSize.height / 2) {
         // Bottom corner — touch must stay ABOVE the corner.
-        y = math.min(y, cornerOrigin.dy);
+        y = y.clamp(-pageSize.height * 1.05, cornerOrigin.dy);
       } else {
         // Top corner — touch must stay BELOW the corner.
-        y = math.max(y, cornerOrigin.dy);
+        y = y.clamp(cornerOrigin.dy, pageSize.height * 2.05);
       }
       // Reasonable horizontal bounds
       x = x.clamp(-pageSize.width * 0.1, pageSize.width * 1.1);
@@ -336,10 +369,10 @@ class PageCurlPhysics {
       // Horizontal or Both
       if (cornerOrigin.dx >= pageSize.width / 2) {
         // Right corner — touch must stay to the LEFT of the corner.
-        x = math.min(x, cornerOrigin.dx);
+        x = x.clamp(-pageSize.width * 1.05, cornerOrigin.dx);
       } else {
         // Left corner — touch must stay to the RIGHT of the corner.
-        x = math.max(x, cornerOrigin.dx);
+        x = x.clamp(cornerOrigin.dx, pageSize.width * 2.05);
       }
       // Reasonable vertical bounds
       y = y.clamp(-pageSize.height * 0.1, pageSize.height * 1.1);

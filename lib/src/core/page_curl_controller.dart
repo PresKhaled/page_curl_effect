@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/widgets.dart';
 
 import '../config/page_curl_config.dart';
@@ -15,75 +17,9 @@ typedef OnFlipEnd = void Function(int newPage);
 /// Orchestrates the page curl state machine and animation lifecycle.
 ///
 /// Extends Flutter's [PageController] so that **one controller instance**
-/// can serve both navigation modes of an EPUB / book reader:
-///
-/// | Mode | Scroll clients | Navigation |
-/// |------|---------------|-----------|
-/// | `PageView` (curl OFF) | `hasClients == true` | Delegates to [PageController] scroll physics |
-/// | `PageCurlView` (curl ON) | `hasClients == false` | Internal curl animation |
-///
-/// ### Why extend `PageController`?
-///
-/// Consumer apps that conditionally toggle the page curl effect previously had
-/// to maintain two separate controllers — a [PageController] for a regular
-/// [PageView] and a [PageCurlController] for [PageCurlView] — then keep their
-/// page-index state in sync manually. By inheriting from [PageController],
-/// one controller suffices regardless of which view is active:
-///
-/// ```dart
-/// final ctrl = PageCurlController(vsync: this, config: ..., itemCount: 100);
-///
-/// // Curl mode — pass to PageCurlView:
-/// PageCurlView(controller: ctrl, ...)
-///
-/// // Normal mode — pass to PageView:
-/// PageView.builder(controller: ctrl, ...)
-///
-/// // Navigation works the same way in both modes:
-/// ctrl.nextPage(duration: kThemeAnimationDuration, curve: Curves.easeInOut);
-/// ctrl.jumpToPage(5);
-/// ```
-///
-/// ### `PageController` API behaviour by mode
-///
-/// * **[page]** — returns the actual scroll-position page when a [PageView]
-///   is attached; otherwise returns [currentPage] as a [double].
-/// * **[jumpToPage]** — updates [currentPage] and, when clients are attached,
-///   also jumps the underlying scroll position.
-/// * **[animateToPage]** / **[nextPage]** / **[previousPage]** — delegates to
-///   scroll animation in PageView mode; uses curl animation in curl mode.
-///
-/// ### Lifecycle
-///
-/// Must be created with a [TickerProvider] (typically via
-/// [TickerProviderStateMixin]) and **must** be [dispose]d when no longer
-/// needed — this cleans up both the curl [AnimationController] and the
-/// [PageController] scroll resources.
-///
-/// ```dart
-/// final controller = PageCurlController(
-///   vsync: this,
-///   config: const PageCurlConfig(),
-///   itemCount: 20,
-/// );
-/// // ...
-/// controller.dispose();
-/// ```
+/// can serve both navigation modes of an EPUB / book reader.
 class PageCurlController extends PageController {
   /// Creates a [PageCurlController].
-  ///
-  /// - [vsync] — the [TickerProvider] for the internal curl animation.
-  /// - [config] — master configuration for timing, curves, and thresholds.
-  /// - [itemCount] — total number of pages.
-  /// - [initialPage] — the page shown initially (defaults to 0). Forwarded
-  ///   to [PageController] so [PageView] starts at the correct position.
-  /// - [keepPage] — forwarded to [PageController] (relevant in PageView mode).
-  /// - [viewportFraction] — forwarded to [PageController] (PageView mode).
-  /// - [scrollBehavior] — forwarded to [PageController] (PageView mode).
-  /// - [onFlipStart] — called when a curl flip gesture or animation begins.
-  /// - [onFlipEnd] — called when a curl flip animation completes.
-  /// - [onPageChanged] — called when the current page index changes in
-  ///   **either** mode (swipe in PageView or curl flip completion).
   PageCurlController({
     required TickerProvider vsync,
     required this.config,
@@ -94,7 +30,7 @@ class PageCurlController extends PageController {
     this.onFlipStart,
     this.onFlipEnd,
     this.onPageChanged,
-  })  : _currentPage = initialPage {
+  }) : _currentPage = initialPage {
     _animationController = AnimationController(
       vsync: vsync,
       duration: config.animationDuration,
@@ -122,10 +58,6 @@ class PageCurlController extends PageController {
   final OnFlipEnd? onFlipEnd;
 
   /// Called when the current page index changes.
-  ///
-  /// Fires in **both** modes:
-  /// - In PageView mode: when a swipe settles on a new page.
-  /// - In curl mode: when a flip animation completes or [jumpToPage] is called.
   final ValueChanged<int>? onPageChanged;
 
   // ---------------------------------------------------------------------------
@@ -133,10 +65,6 @@ class PageCurlController extends PageController {
   // ---------------------------------------------------------------------------
 
   /// The current integer page index.
-  ///
-  /// In PageView mode this stays in sync with the scroll position via
-  /// [_syncFromScrollPosition]. In curl mode it is updated on flip completion
-  /// or [jumpToPage].
   int get currentPage => _currentPage;
   int _currentPage;
 
@@ -153,16 +81,18 @@ class PageCurlController extends PageController {
   Offset _cornerOrigin = Offset.zero;
 
   /// Notifier for the current virtual touch point — consumed by [PageCurlPainter].
-  ///
-  /// Emits on every drag update and every animation frame in curl mode.
   ValueNotifier<Offset> get touchPointNotifier => _touchPointNotifier;
   final ValueNotifier<Offset> _touchPointNotifier = ValueNotifier<Offset>(
     Offset.zero,
   );
 
+  /// Notifier fired on lifecycle/state/page transitions (such as [jumpToPage],
+  /// drag start, or animation completion) so [PageCurlView] updates cleanly
+  /// without rebuilding the widget tree on every drag frame.
+  ValueNotifier<int> get stateChangeNotifier => _stateChangeNotifier;
+  final ValueNotifier<int> _stateChangeNotifier = ValueNotifier<int>(0);
+
   /// The [Animation] driving the current automatic curl flip.
-  ///
-  /// Use this as the `repaint` listenable for [PageCurlPainter].
   Animation<double> get animation => _animationController;
 
   // ---------------------------------------------------------------------------
@@ -176,6 +106,13 @@ class PageCurlController extends PageController {
 
   /// The target touch point for the current animation.
   Offset _animationTarget = Offset.zero;
+
+  /// Initial touch position when a drag started (for delta-based peeling).
+  Offset? _dragStartPosition;
+
+  /// Whether touch coordinates map 1:1 to [touchPointNotifier] (near corner)
+  /// or use scaled delta mapping from [_cornerOrigin] (mid-page swipe).
+  bool _useDirectTouch = true;
 
   /// Cached page size — set externally by [PageCurlView] on layout.
   Size _pageSize = Size.zero;
@@ -193,29 +130,9 @@ class PageCurlController extends PageController {
   // PageController overrides
   // ---------------------------------------------------------------------------
 
-  /// The logical initial page used by [PageController] when creating a new
-  /// [ScrollPosition] for an attached [PageView].
-  ///
-  /// **Why this override is critical:**
-  /// Flutter's `PageController.createScrollPosition()` passes `this.initialPage`
-  /// to the internal `_PagePosition`, which uses it to compute the starting
-  /// scroll offset during the first layout pass. Without this override,
-  /// `initialPage` would forever return the value frozen at construction time
-  /// (e.g. `0`), so switching a [PageView] on while `_currentPage == 9` would
-  /// incorrectly render page 0.
-  ///
-  /// By returning `_currentPage` here, the attached [PageView] always starts
-  /// at the correct page — with zero flicker, no post-frame callbacks, and no
-  /// need to recreate the controller.
   @override
   int get initialPage => _currentPage;
 
-  /// The current page as a [double].
-  ///
-  /// * **PageView mode** (`hasClients == true`): returns the fractional scroll
-  ///   position from the attached [ScrollPosition] (e.g. `0.7` mid-swipe).
-  /// * **Curl mode** (`hasClients == false`): returns [currentPage] cast to
-  ///   [double] (always an integer value).
   @override
   double? get page {
     if (hasClients && positions.length == 1) {
@@ -224,31 +141,28 @@ class PageCurlController extends PageController {
     return _currentPage.toDouble();
   }
 
-  /// Jumps to [page] without animation.
-  ///
-  /// In **PageView mode**, updates [currentPage] and immediately moves the
-  /// underlying scroll position. In **curl mode**, updates [currentPage]
-  /// directly (the visual update is immediate because no scroll position
-  /// exists).
   @override
   void jumpToPage(int page) {
     if (_disposed) return;
     if (page < 0 || page >= itemCount) return;
-    // Update our internal index and notify listeners in both modes.
+
+    if (_state != CurlState.idle) {
+      _animationController
+        ..stop()
+        ..removeListener(_onAnimationTick)
+        ..reset();
+      _state = CurlState.idle;
+    }
+
     _currentPage = page;
     onPageChanged?.call(_currentPage);
-    // Also move the scroll position when a PageView is attached.
+    _notifyStateChanged();
+
     if (hasClients) {
       super.jumpToPage(page);
     }
   }
 
-  /// Animates to [page].
-  ///
-  /// * **PageView mode**: delegates to [PageController]'s scroll animation.
-  /// * **Curl mode**: performs an immediate [jumpToPage] (the animated curl
-  ///   experience is provided via the gesture-driven API or [flipForward] /
-  ///   [flipBackward]).
   @override
   Future<void> animateToPage(
     int page, {
@@ -263,10 +177,6 @@ class PageCurlController extends PageController {
     }
   }
 
-  /// Animates to the next page.
-  ///
-  /// * **PageView mode**: delegates to [PageController.nextPage].
-  /// * **Curl mode**: triggers [flipForward] with a curl animation.
   @override
   Future<void> nextPage({
     required Duration duration,
@@ -280,10 +190,6 @@ class PageCurlController extends PageController {
     }
   }
 
-  /// Animates to the previous page.
-  ///
-  /// * **PageView mode**: delegates to [PageController.previousPage].
-  /// * **Curl mode**: triggers [flipBackward] with a curl animation.
   @override
   Future<void> previousPage({
     required Duration duration,
@@ -301,29 +207,20 @@ class PageCurlController extends PageController {
   // ScrollController hooks — bidirectional sync with PageView
   // ---------------------------------------------------------------------------
 
-  /// Attaches a [ScrollPosition] (called automatically when a [PageView] using
-  /// this controller is built) and registers [_syncFromScrollPosition] so that
-  /// [currentPage] stays in sync while the user swipes in PageView mode.
   @override
   void attach(ScrollPosition position) {
     super.attach(position);
     position.addListener(_syncFromScrollPosition);
   }
 
-  /// Detaches the [ScrollPosition] and removes the sync listener.
   @override
   void detach(ScrollPosition position) {
     position.removeListener(_syncFromScrollPosition);
     super.detach(position);
   }
 
-  /// Reads the current scroll-position page and updates [_currentPage].
-  ///
-  /// Called on every scroll frame in PageView mode. Only fires [onPageChanged]
-  /// when the rounded integer page actually changes, preventing redundant
-  /// rebuilds during mid-swipe fractional values.
   void _syncFromScrollPosition() {
-    if (_disposed) return;
+    if (_disposed || itemCount <= 0) return;
     if (!hasClients || positions.length != 1) return;
     final rawPage = super.page;
     if (rawPage == null) return;
@@ -354,10 +251,66 @@ class PageCurlController extends PageController {
   // Public API — Drag Lifecycle (curl mode)
   // ---------------------------------------------------------------------------
 
-  /// Called when a drag gesture begins at [position] (local coordinates).
+  /// Checks whether a drag starting at [startPosition] moving by [delta]
+  /// can initiate a valid page curl in the corresponding direction.
+  bool canStartDrag(Offset startPosition, Offset delta) {
+    if (_disposed || _state != CurlState.idle || _pageSize == Size.zero) {
+      return false;
+    }
+    if (!PageCurlPhysics.isInHotspot(
+      startPosition,
+      _pageSize,
+      config.hotspotRatio,
+      config.curlAxis,
+    )) {
+      return false;
+    }
+    final dir = _resolveDirectionForDelta(delta);
+    return _canFlip(dir);
+  }
+
+  /// Starts a curl gesture using the pointer's initial [startPosition],
+  /// [currentPosition], and initial movement [delta].
   ///
-  /// Returns `true` if the drag was accepted (started in a hotspot and
-  /// the flip direction is valid). Returns `false` otherwise.
+  /// Determining the flip direction from [delta] (rather than solely from which
+  /// half of the screen was touched) enables natural swiping from anywhere on
+  /// the page in both LTR and RTL reading modes.
+  bool onDragStartWithDelta(
+    Offset startPosition,
+    Offset currentPosition,
+    Offset delta,
+  ) {
+    if (_disposed || _state != CurlState.idle || _pageSize == Size.zero) {
+      return false;
+    }
+    if (!PageCurlPhysics.isInHotspot(
+      startPosition,
+      _pageSize,
+      config.hotspotRatio,
+      config.curlAxis,
+    )) {
+      return false;
+    }
+
+    final CurlDirection newDirection = _resolveDirectionForDelta(delta);
+    if (!_canFlip(newDirection)) return false;
+
+    final Offset corner =
+        _resolveCornerForDirection(startPosition, newDirection);
+
+    _direction = newDirection;
+    _cornerOrigin = corner;
+    _dragStartPosition = startPosition;
+    _useDirectTouch = _isNearCornerEdge(startPosition, corner);
+    _state = CurlState.dragging;
+
+    _touchPointNotifier.value = _mapPositionToVirtualTouch(currentPosition);
+    onFlipStart?.call(_currentPage, _direction);
+    _notifyStateChanged();
+    return true;
+  }
+
+  /// Legacy drag start anchored by nearest corner to [position].
   bool onDragStart(Offset position) {
     if (_disposed) return false;
     if (_state != CurlState.idle) return false;
@@ -392,10 +345,13 @@ class PageCurlController extends PageController {
 
     _direction = newDirection;
     _cornerOrigin = corner;
+    _dragStartPosition = position;
+    _useDirectTouch = true;
     _state = CurlState.dragging;
     _touchPointNotifier.value = position;
 
     onFlipStart?.call(_currentPage, _direction);
+    _notifyStateChanged();
     return true;
   }
 
@@ -404,14 +360,7 @@ class PageCurlController extends PageController {
     if (_disposed) return;
     if (_state != CurlState.dragging) return;
 
-    final constrained = PageCurlPhysics.constrainTouchPoint(
-      position,
-      _cornerOrigin,
-      _pageSize,
-      config.curlAxis,
-      verticalElasticityRatio: config.verticalElasticityRatio,
-    );
-    _touchPointNotifier.value = constrained;
+    _touchPointNotifier.value = _mapPositionToVirtualTouch(position);
   }
 
   /// Called when the drag gesture ends.
@@ -442,6 +391,13 @@ class PageCurlController extends PageController {
     }
 
     _animationController.addListener(_onAnimationTick);
+    _notifyStateChanged();
+  }
+
+  /// Cancels an active drag gracefully by snapping back to [_cornerOrigin].
+  void onDragCancel() {
+    if (_disposed || _state != CurlState.dragging) return;
+    onDragEnd(velocity: Offset.zero);
   }
 
   // ---------------------------------------------------------------------------
@@ -449,11 +405,10 @@ class PageCurlController extends PageController {
   // ---------------------------------------------------------------------------
 
   /// Programmatically flips to the next page with a curl animation.
-  ///
-  /// No-op if [state] ≠ [CurlState.idle] or already on the last page.
   void flipForward() {
     if (_disposed) return;
     if (_state != CurlState.idle) return;
+    if (_pageSize == Size.zero) return;
     if (!_canFlip(CurlDirection.forward)) return;
 
     _direction = CurlDirection.forward;
@@ -463,10 +418,10 @@ class PageCurlController extends PageController {
     } else {
       if (_textDirection == TextDirection.rtl) {
         _cornerOrigin = Offset(0, _pageSize.height);
-        _releasePoint = Offset(_pageSize.width * 0.3, _pageSize.height * 0.9);
+        _releasePoint = Offset(_pageSize.width * 0.2, _pageSize.height * 0.9);
       } else {
         _cornerOrigin = Offset(_pageSize.width, _pageSize.height);
-        _releasePoint = Offset(_pageSize.width * 0.7, _pageSize.height * 0.9);
+        _releasePoint = Offset(_pageSize.width * 0.8, _pageSize.height * 0.9);
       }
     }
     _animationTarget = PageCurlPhysics.computeFlipCompletionTarget(
@@ -477,6 +432,7 @@ class PageCurlController extends PageController {
     _state = CurlState.animatingForward;
 
     onFlipStart?.call(_currentPage, _direction);
+    _notifyStateChanged();
 
     _animationController
       ..duration = config.animationDuration
@@ -485,11 +441,10 @@ class PageCurlController extends PageController {
   }
 
   /// Programmatically flips to the previous page with a curl animation.
-  ///
-  /// No-op if [state] ≠ [CurlState.idle] or already on the first page.
   void flipBackward() {
     if (_disposed) return;
     if (_state != CurlState.idle) return;
+    if (_pageSize == Size.zero) return;
     if (!_canFlip(CurlDirection.backward)) return;
 
     _direction = CurlDirection.backward;
@@ -499,10 +454,10 @@ class PageCurlController extends PageController {
     } else {
       if (_textDirection == TextDirection.rtl) {
         _cornerOrigin = Offset(_pageSize.width, _pageSize.height);
-        _releasePoint = Offset(_pageSize.width * 0.7, _pageSize.height * 0.9);
+        _releasePoint = Offset(_pageSize.width * 0.8, _pageSize.height * 0.9);
       } else {
         _cornerOrigin = Offset(0, _pageSize.height);
-        _releasePoint = Offset(_pageSize.width * 0.3, _pageSize.height * 0.9);
+        _releasePoint = Offset(_pageSize.width * 0.2, _pageSize.height * 0.9);
       }
     }
     _animationTarget = PageCurlPhysics.computeFlipCompletionTarget(
@@ -513,6 +468,7 @@ class PageCurlController extends PageController {
     _state = CurlState.animatingForward;
 
     onFlipStart?.call(_currentPage, _direction);
+    _notifyStateChanged();
 
     _animationController
       ..duration = config.animationDuration
@@ -524,27 +480,120 @@ class PageCurlController extends PageController {
   // Disposal
   // ---------------------------------------------------------------------------
 
-  /// Disposes the curl [AnimationController], the [touchPointNotifier], and
-  /// the underlying [PageController] scroll resources.
-  ///
-  /// Must be called exactly once. Subsequent calls are no-ops.
   @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    // 1. Clean up curl-specific resources first.
     _animationController
       ..removeListener(_onAnimationTick)
       ..removeStatusListener(_onAnimationStatusChanged)
       ..dispose();
     _touchPointNotifier.dispose();
-    // 2. Clean up PageController / ScrollController / ChangeNotifier.
+    _stateChangeNotifier.dispose();
     super.dispose();
   }
 
   // ---------------------------------------------------------------------------
-  // Private — Curl Animation
+  // Private — Helpers & Animation
   // ---------------------------------------------------------------------------
+
+  void _notifyStateChanged() {
+    if (!_disposed) {
+      _stateChangeNotifier.value++;
+    }
+  }
+
+  CurlDirection _resolveDirectionForDelta(Offset delta) {
+    if (config.curlAxis == CurlAxis.vertical) {
+      return delta.dy < 0 ? CurlDirection.forward : CurlDirection.backward;
+    }
+    final bool isRtl = _textDirection == TextDirection.rtl;
+    if (delta.dx < 0) {
+      return isRtl ? CurlDirection.backward : CurlDirection.forward;
+    } else {
+      return isRtl ? CurlDirection.forward : CurlDirection.backward;
+    }
+  }
+
+  Offset _resolveCornerForDirection(
+    Offset startPosition,
+    CurlDirection dir,
+  ) {
+    if (config.curlAxis == CurlAxis.vertical) {
+      final double xCorner =
+          startPosition.dx < _pageSize.width / 2 ? 0.0 : _pageSize.width;
+      final double yCorner =
+          dir == CurlDirection.forward ? _pageSize.height : 0.0;
+      return Offset(xCorner, yCorner);
+    }
+
+    final bool isRtl = _textDirection == TextDirection.rtl;
+    final double yCorner =
+        startPosition.dy < _pageSize.height / 2 ? 0.0 : _pageSize.height;
+    final bool peelFromLeftEdge = isRtl
+        ? (dir == CurlDirection.forward)
+        : (dir == CurlDirection.backward);
+    return Offset(peelFromLeftEdge ? 0.0 : _pageSize.width, yCorner);
+  }
+
+  bool _isNearCornerEdge(Offset startPosition, Offset corner) {
+    if (config.curlAxis == CurlAxis.vertical) {
+      return (startPosition.dy - corner.dy).abs() <= _pageSize.height * 0.16;
+    }
+    return (startPosition.dx - corner.dx).abs() <= _pageSize.width * 0.16;
+  }
+
+  Offset _mapPositionToVirtualTouch(Offset position) {
+    if (_useDirectTouch || _dragStartPosition == null) {
+      return PageCurlPhysics.constrainTouchPoint(
+        position,
+        _cornerOrigin,
+        _pageSize,
+        config.curlAxis,
+        verticalElasticityRatio: config.verticalElasticityRatio,
+      );
+    }
+
+    final double dx = position.dx - _dragStartPosition!.dx;
+    final double dy = position.dy - _dragStartPosition!.dy;
+
+    final Offset rawMapped;
+    if (config.curlAxis == CurlAxis.vertical) {
+      final double availableSpan = math.max(
+        _cornerOrigin.dy == 0.0
+            ? _pageSize.height - _dragStartPosition!.dy
+            : _dragStartPosition!.dy,
+        _pageSize.height * 0.35,
+      );
+      final double gain =
+          (_pageSize.height * 1.4 / availableSpan).clamp(1.35, 2.4);
+      rawMapped = Offset(
+        _cornerOrigin.dx + dx,
+        _cornerOrigin.dy + dy * gain,
+      );
+    } else {
+      final double availableSpan = math.max(
+        _cornerOrigin.dx == 0.0
+            ? _pageSize.width - _dragStartPosition!.dx
+            : _dragStartPosition!.dx,
+        _pageSize.width * 0.35,
+      );
+      final double gain =
+          (_pageSize.width * 1.4 / availableSpan).clamp(1.35, 2.4);
+      rawMapped = Offset(
+        _cornerOrigin.dx + dx * gain,
+        _cornerOrigin.dy + dy,
+      );
+    }
+
+    return PageCurlPhysics.constrainTouchPoint(
+      rawMapped,
+      _cornerOrigin,
+      _pageSize,
+      config.curlAxis,
+      verticalElasticityRatio: config.verticalElasticityRatio,
+    );
+  }
 
   void _onAnimationTick() {
     if (_disposed) return;
@@ -577,14 +626,11 @@ class PageCurlController extends PageController {
     }
 
     _state = CurlState.idle;
+    _dragStartPosition = null;
     _animationController.reset();
+    _notifyStateChanged();
   }
 
-  // ---------------------------------------------------------------------------
-  // Private — Decision Logic
-  // ---------------------------------------------------------------------------
-
-  /// Whether a flip in [direction] is allowed given the current page index.
   bool _canFlip(CurlDirection direction) {
     if (direction == CurlDirection.forward) {
       return _currentPage < itemCount - 1;
@@ -593,22 +639,38 @@ class PageCurlController extends PageController {
     }
   }
 
-  /// Decides whether the flip should complete or snap back based on
-  /// drag distance and fling velocity.
+  /// Decides whether the flip should complete or snap back using signed
+  /// projection onto the completion direction (`target - cornerOrigin`), which
+  /// handles both LTR and RTL identically, plus normalized primary-axis drag
+  /// progress.
   bool _shouldCompleteFlip(Offset velocity) {
-    final isForward = _direction == CurlDirection.forward;
-    final relevantVelocity = config.curlAxis == CurlAxis.vertical
-        ? (isForward ? -velocity.dy : velocity.dy)
-        : (isForward ? -velocity.dx : velocity.dx);
+    final target = PageCurlPhysics.computeFlipCompletionTarget(
+      _cornerOrigin,
+      _pageSize,
+      config.curlAxis,
+    );
+
+    final double relevantVelocity;
+    final double normalizedProgress;
+    if (config.curlAxis == CurlAxis.vertical) {
+      final double sign = (target.dy - _cornerOrigin.dy) >= 0 ? 1.0 : -1.0;
+      relevantVelocity = velocity.dy * sign;
+      normalizedProgress = _pageSize.height > 0
+          ? (_touchPointNotifier.value.dy - _cornerOrigin.dy).abs() /
+              _pageSize.height
+          : 0.0;
+    } else {
+      final double sign = (target.dx - _cornerOrigin.dx) >= 0 ? 1.0 : -1.0;
+      relevantVelocity = velocity.dx * sign;
+      normalizedProgress = _pageSize.width > 0
+          ? (_touchPointNotifier.value.dx - _cornerOrigin.dx).abs() /
+              _pageSize.width
+          : 0.0;
+    }
 
     if (relevantVelocity > config.flingVelocityThreshold) return true;
     if (relevantVelocity < -config.flingVelocityThreshold) return false;
 
-    final depth = PageCurlPhysics.computeCurlDepth(
-      _cornerOrigin,
-      _touchPointNotifier.value,
-      _pageSize,
-    );
-    return depth >= config.dragCompletionThreshold;
+    return normalizedProgress >= config.dragCompletionThreshold;
   }
 }
